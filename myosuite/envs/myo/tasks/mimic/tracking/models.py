@@ -32,6 +32,69 @@ TOUCH_SENSOR = "foot_touch"
 _CONTACT_FORCE_BIT = 1  # mjlab _CONTACT_DATA_MAP["force"]
 _CONTACT_NETFORCE = 3  # mjlab _CONTACT_REDUCE_MAP["netforce"]
 
+HAND_JOINT_PREFIXES = (
+    "mcp",
+    "pm",
+    "md",
+    "cmc_",
+    "mp_",
+    "ip_",
+    "node_JT",
+    "node_LUM",
+)
+"""Prefixes of finger, thumb, and extensor-hood joints absent from body-only mocap."""
+
+
+def is_hand_joint(name: str) -> bool:
+    """Whether *name* is a finger, thumb, or extensor-hood joint."""
+    return name.startswith(HAND_JOINT_PREFIXES)
+
+
+def passive_hand_rest_angles(
+    m: mujoco.MjModel, settle_s: float = 0.5
+) -> dict[str, float]:
+    """Relaxed passive equilibrium angles for finger/thumb joints at zero excitation.
+
+    Holds all non-hand DOFs at ``m.qpos0`` and integrates ``m`` forward for
+    *settle_s* seconds with zero muscle excitation so hand joints settle into their
+    natural passive curl rather than flat ``0 deg`` extension.
+    """
+    hand_jids = [
+        j
+        for j in range(m.njnt)
+        if m.jnt_type[j] != mujoco.mjtJoint.mjJNT_FREE
+        and is_hand_joint(m.joint(j).name)
+    ]
+    if not hand_jids:
+        return {}
+    hand_qadr = np.array([m.jnt_qposadr[j] for j in hand_jids], dtype=np.intp)
+    hand_dadr = np.array([m.jnt_dofadr[j] for j in hand_jids], dtype=np.intp)
+    pin_q = np.ones(m.nq, dtype=bool)
+    pin_q[hand_qadr] = False
+    pin_v = np.ones(m.nv, dtype=bool)
+    pin_v[hand_dadr] = False
+
+    d = mujoco.MjData(m)
+    mujoco.mj_resetData(m, d)
+    d.qpos[:] = m.qpos0
+    d.qvel[:] = 0.0
+    if m.na:
+        d.act[:] = 0.0
+    d.ctrl[:] = 0.0
+    n_steps = max(1, round(settle_s / float(m.opt.timestep)))
+    for _ in range(n_steps):
+        d.qpos[pin_q] = m.qpos0[pin_q]
+        d.qvel[pin_v] = 0.0
+        mujoco.mj_step(m, d)
+    out: dict[str, float] = {}
+    for j in hand_jids:
+        q = float(d.qpos[m.jnt_qposadr[j]])
+        if m.jnt_limited[j]:
+            lo, hi = float(m.jnt_range[j, 0]), float(m.jnt_range[j, 1])
+            q = float(np.clip(q, lo, hi))
+        out[m.joint(j).name] = q
+    return out
+
 
 @dataclass(frozen=True)
 class MimicModelCfg:
@@ -235,6 +298,9 @@ class ModelInfo:
         self.joint_names = [m.joint(j).name for j in self.joint_ids]
         self.joint_qadr = m.jnt_qposadr[self.joint_ids].copy()
         self.joint_dadr = m.jnt_dofadr[self.joint_ids].copy()
+        self.hand_vcols = tuple(
+            i for i, n in enumerate(self.joint_names) if is_hand_joint(n)
+        )
         self.indep_ids = [j for j in self.joint_ids if j not in coupled]
         self.indep_names = [m.joint(j).name for j in self.indep_ids]
         self.indep_cols = [self.joint_ids.index(j) for j in self.indep_ids]

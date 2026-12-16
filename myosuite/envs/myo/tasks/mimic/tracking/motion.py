@@ -44,7 +44,15 @@ from myosuite.core.model_names import resolve_model_names
 from myosuite.physics.joint_coupling import project_joint_couplings
 from myosuite.terms import mimic_track as mt
 
-from .models import ModelInfo, root_offset
+from .models import (
+    ModelInfo,
+    is_hand_joint,
+    passive_hand_rest_angles,
+    root_offset,
+)
+
+_ABSENT_HAND_PTP_RAD = 1e-3
+"""Peak-to-peak threshold (rad) below which a hand joint is treated as absent from mocap."""
 
 QPOS_WIDTH = {
     int(mujoco.mjtJoint.mjJNT_FREE): 7,
@@ -272,6 +280,7 @@ class MotionLib:
     frame_bin: Any
     frames: dict[str, Any]
     quality_flags: list[list[str]] = dataclasses.field(default_factory=list)
+    untrack_vcols: tuple[int, ...] = ()
 
     @property
     def num_frames(self) -> int:
@@ -355,12 +364,75 @@ def build_motion_lib(
     frame_bin = np.empty(int(lens.sum()), np.int64)
     for b, (c, s) in enumerate(zip(bin_clip, bin_start)):
         frame_bin[s : min(s + bin_frames, start[c] + lens[c])] = b
-    flags = [list((read_refit_meta(f) or {}).get("quality_flags", [])) for f in files]
+    metas = [read_refit_meta(f) or {} for f in files]
+    flags = [list(meta.get("quality_flags", [])) for meta in metas]
+    untrack_vcols = _detect_untracked_vcols(clips, metas, info)
+    if untrack_vcols:
+        _apply_relaxed_hand_reset(m, info, frames, untrack_vcols)
     return MotionLib(
         names=names, dt=dt, clip_start=start, clip_len=lens, clip_end=start + lens - 1,
         clip_id=clip_id, bin_frames=bin_frames, bin_clip=bin_clip, bin_start=bin_start,
         frame_bin=frame_bin, frames=frames, quality_flags=flags,
+        untrack_vcols=untrack_vcols,
     )  # fmt: skip
+
+
+def _detect_untracked_vcols(
+    clips: Sequence[dict[str, np.ndarray]],
+    metas: Sequence[dict[str, Any]],
+    info: ModelInfo,
+) -> tuple[int, ...]:
+    """Joint column indices absent from every clip in the library."""
+    name_to_col = {n: i for i, n in enumerate(info.joint_names)}
+    per_clip: list[set[str]] = []
+    for clip, meta in zip(clips, metas):
+        absent: set[str] = {
+            str(n) for n in (meta.get("untracked_joints") or ()) if str(n) in name_to_col
+        }
+        q = clip["joint_pos"]
+        for col in info.hand_vcols:
+            if float(np.ptp(q[:, col])) < _ABSENT_HAND_PTP_RAD:
+                absent.add(info.joint_names[col])
+        per_clip.append(absent)
+    if not per_clip:
+        return ()
+    common = set.intersection(*per_clip)
+    if not common:
+        return ()
+    # Propagate to coupled joints whose independent driver is untracked.
+    id_to_name = dict(zip(info.joint_ids, info.joint_names))
+    for dep_id, (indep_id, _) in info.coupled.items():
+        if indep_id is not None and id_to_name.get(indep_id) in common:
+            if dep_id in id_to_name:
+                common.add(id_to_name[dep_id])
+    return tuple(sorted(name_to_col[n] for n in common if n in name_to_col))
+
+
+def _apply_relaxed_hand_reset(
+    m: mujoco.MjModel,
+    info: ModelInfo,
+    frames: dict[str, np.ndarray],
+    untrack_vcols: tuple[int, ...],
+) -> None:
+    """Initialize untracked hand DOFs in ``reset_qpos`` to relaxed passive curl."""
+    hand_cols = [
+        col for col in untrack_vcols if is_hand_joint(info.joint_names[col])
+    ]
+    if not hand_cols:
+        return
+    rest = passive_hand_rest_angles(m)
+    if not rest:
+        return
+    reset_qpos = frames["reset_qpos"].astype(np.float64, copy=True)
+    reset_qvel = frames["reset_qvel"].astype(np.float64, copy=True)
+    for col in hand_cols:
+        name = info.joint_names[col]
+        if name in rest:
+            reset_qpos[:, info.joint_qadr[col]] = rest[name]
+            reset_qvel[:, info.joint_dadr[col]] = 0.0
+    project_joint_couplings(info.couplings, reset_qpos, reset_qvel)
+    frames["reset_qpos"] = reset_qpos.astype(np.float32)
+    frames["reset_qvel"] = reset_qvel.astype(np.float32)
 
 
 def write_synthetic_clip(
